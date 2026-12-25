@@ -1,63 +1,83 @@
 # open-source-gpt
 
-A GPT language model built and trained **from scratch**: its own tokenizer, its own
-transformer, its own training loop. No pretrained weights, no external model APIs.
+A GPT language model built and trained from scratch, fully open source (MIT).
+Everything is in this repo: the tokenizer, the model, the training loop and the sampler.
+No pretrained weights are used.
 
-## What this is, and is not
+## What this is, and what it is not
 
-This is a complete, working, small-scale GPT that you can read end to end and train
-yourself. It is **not** comparable to frontier models such as GPT-6.3 Astra. Those take
-tens of thousands of GPUs and web-scale data; the architecture here is the same family,
-but capability comes from scale, and this repo starts at the small end. The roadmap
-below shows what each step up costs.
+This is a real, working GPT you can train yourself, from a 1M-parameter model on a
+laptop CPU up to roughly 80M parameters on a single GPU.
 
-## What's inside
+It is not a frontier model. Models such as GPT-6.3 Astra or the large open-weight
+models (Kimi, DeepSeek, Qwen) are thousands of times larger and are trained on
+GPU clusters with web-scale data. The gap is compute and data, not code: the
+architecture here uses the same building blocks those open models use.
 
-| File | What it does |
+## Architecture
+
+Decoder-only transformer, following the design common to current open-weight LLMs
+(Llama, Qwen, Gemma):
+
+| Component | Choice |
 |---|---|
-| `osgpt/tokenizer.py` | Byte-level BPE tokenizer trained on your text. Pure Python. |
-| `osgpt/model.py` | Decoder-only transformer: RMSNorm, rotary position embeddings, causal attention, weight tying. |
-| `osgpt/train.py` | Tokenizes the data and trains: AdamW, warmup + cosine learning rate, gradient clipping, mixed precision on GPU. |
-| `osgpt/sample.py` | Generates text from a checkpoint. |
-| `tests/` | Tokenizer round-trip, causality, overfit and end-to-end training tests. |
+| Normalisation | RMSNorm, pre-norm |
+| Position | Rotary embeddings (RoPE) |
+| Attention | Causal, with grouped-query attention (GQA) |
+| Feed-forward | SwiGLU |
+| Other | No biases, tied input/output embeddings |
+| Tokenizer | Byte-level BPE, trained on your own text |
+
+Not implemented yet: mixture-of-experts layers, KV cache, QK-norm.
 
 ## Quick start
 
 ```bash
 pip install -e ".[dev]"
-pytest                      # 9 tests, a few seconds on CPU
+pytest                      # 10 tests
 
-# Train on any UTF-8 text file
-python -m osgpt.train --data data/input.txt --preset tiny --vocab-size 1024 --steps 2000 --lr 3e-3
-python -m osgpt.sample --out out --prompt "Once upon a time"
+# 1. Put plain-text files in data/, then build the tokenizer and token files
+python -m osgpt.prepare --input data/*.txt --out data --vocab-size 4096
+
+# 2. Train
+python -m osgpt.train --data data --out out --preset tiny --steps 2000
+
+# 3. Generate
+python -m osgpt.sample --ckpt out/ckpt.pt --prompt "Once upon a time"
 ```
 
-Outputs go to `out/`: `tokenizer.json`, `train.bin`, `val.bin`, `ckpt.pt` (the best
-checkpoint by validation loss). Delete `out/` when you change the data or vocabulary
-size, because the tokenizer and token files are reused if they exist.
+Training uses a GPU automatically if one is present. Add `--resume` to continue a run.
 
 ## Model sizes
 
-| Preset | Layers / heads / width | Context | Parameters (4096 vocab) | Runs on |
-|---|---|---|---|---|
-| `tiny` | 2 / 2 / 64 | 64 | ~0.4M | CPU, seconds to minutes |
-| `small` | 6 / 6 / 384 | 256 | ~12M | Laptop GPU or free Colab |
-| `base` | 12 / 12 / 768 | 1024 | ~88M | One good GPU, hours to days |
+| Preset | Parameters (4k vocab) | Context | Where to train |
+|---|---|---|---|
+| `tiny` | ~1M | 128 tokens | Laptop CPU, minutes |
+| `small` | ~25M | 512 tokens | One free Colab or Kaggle GPU |
+| `base` | ~80M | 1024 tokens | One strong GPU, many hours |
 
-Only `tiny` has been trained and tested so far (on CPU). `small` and `base` use the
-same code path but have not been run on a GPU yet.
+## Training data
+
+The model learns only from the text you give it, so data decides quality.
+Open datasets on Hugging Face and Kaggle are the practical source. A good first
+one is TinyStories (`roneneldan/TinyStories` on Hugging Face): simple English
+that small models can learn to write coherently. Export any dataset to `.txt`
+files and run `osgpt.prepare` on them.
+
+## Status
+
+Tested on CPU only: unit tests pass, and a 300-step `tiny` run on 0.5 MB of text
+brought validation loss from about 7.6 (random) to 4.7. The `small` and `base`
+presets and GPU training have not been run yet.
 
 ## Roadmap
 
-1. **Now:** character-to-story scale. Train `small` on a few MB to a few hundred MB of text.
-2. **Faster tokenizer training.** The pure-Python BPE is fine up to tens of MB; larger
-   corpora need a faster implementation.
-3. **Chat format.** The tokenizer already reserves `<|user|>`, `<|assistant|>` and
-   `<|endoftext|>`; add a chat dataset and a chat command.
-4. **Scale up.** Multi-GPU training, gradient accumulation, resumable checkpoints,
-   larger presets, streaming datasets.
-5. **Evaluation.** Held-out perplexity and task benchmarks, tracked per checkpoint.
+1. Train `small` on TinyStories on a Colab/Kaggle GPU and publish the checkpoint.
+2. KV cache for faster generation; top-p sampling.
+3. Chat format and instruction fine-tuning.
+4. Larger data, larger presets, mixture-of-experts layers.
+5. Evaluation scripts (perplexity, simple benchmarks).
 
-## License
+## Licence
 
-MIT. See `LICENSE`.
+MIT. See [LICENSE](LICENSE).

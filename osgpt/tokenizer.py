@@ -1,137 +1,106 @@
 """Byte-level BPE tokenizer, trained from scratch. Pure Python, no dependencies.
 
-Token ids: 0..255 are raw bytes, then one id per learned merge, then the
-special tokens. Any UTF-8 text round-trips exactly.
+Ids 0..255 are raw bytes, so any text can be encoded and decoding is lossless.
+Ids 256.. are learned merges. The last id is the end-of-text marker.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 
-EOT = "<|endoftext|>"
-USER = "<|user|>"
-ASSISTANT = "<|assistant|>"
-DEFAULT_SPECIALS = [EOT, USER, ASSISTANT]
-
-_CHUNK = re.compile(r"\s*\S+|\s+")
+# Split text into "word" chunks; merges never cross a chunk boundary.
+# Every character lands in exactly one chunk, so encode/decode round-trips.
+CHUNK = re.compile(r"\s?\S+|\s")
 
 
-def _merge(word: tuple[int, ...], pair: tuple[int, int], new_id: int) -> tuple[int, ...]:
-    out, i, n = [], 0, len(word)
+def _merge(ids: list[int], pair: tuple[int, int], new: int) -> list[int]:
+    out, i, n = [], 0, len(ids)
     while i < n:
-        if i + 1 < n and word[i] == pair[0] and word[i + 1] == pair[1]:
-            out.append(new_id)
+        if i < n - 1 and ids[i] == pair[0] and ids[i + 1] == pair[1]:
+            out.append(new)
             i += 2
         else:
-            out.append(word[i])
+            out.append(ids[i])
             i += 1
-    return tuple(out)
+    return out
 
 
-class BPETokenizer:
-    def __init__(self, merges: list[tuple[int, int]], specials: list[str] | None = None):
+class Tokenizer:
+    def __init__(self, merges: list[tuple[int, int]]):
         self.merges = [tuple(m) for m in merges]
-        self.specials = list(DEFAULT_SPECIALS if specials is None else specials)
-        self.ranks = {pair: i for i, pair in enumerate(self.merges)}
-        self.vocab: list[bytes] = [bytes([i]) for i in range(256)]
+        self.ranks = {pair: 256 + i for i, pair in enumerate(self.merges)}
+        self.vocab = [bytes([i]) for i in range(256)]
         for a, b in self.merges:
             self.vocab.append(self.vocab[a] + self.vocab[b])
-        self.special_ids = {s: len(self.vocab) + i for i, s in enumerate(self.specials)}
-        self._id_to_special = {i: s for s, i in self.special_ids.items()}
-        self._special_re = (
-            re.compile("(" + "|".join(re.escape(s) for s in self.specials) + ")")
-            if self.specials
-            else None
-        )
+        self.eot_id = len(self.vocab)
         self._cache: dict[str, list[int]] = {}
 
     @property
     def vocab_size(self) -> int:
-        return len(self.vocab) + len(self.specials)
+        return len(self.vocab) + 1  # +1 for end-of-text
 
-    @property
-    def eot_id(self) -> int:
-        return self.special_ids[EOT]
-
-    # ------------------------------------------------------------- training
     @classmethod
-    def train(cls, text: str, vocab_size: int, specials: list[str] | None = None) -> "BPETokenizer":
-        specials = list(DEFAULT_SPECIALS if specials is None else specials)
-        n_merges = vocab_size - 256 - len(specials)
-        if n_merges < 0:
-            raise ValueError(f"vocab_size must be at least {256 + len(specials)}")
-        if specials:
-            text = re.sub("|".join(re.escape(s) for s in specials), " ", text)
+    def train(cls, text: str, vocab_size: int) -> "Tokenizer":
+        if vocab_size < 258:
+            raise ValueError("vocab_size must be at least 258 (256 bytes + 1 merge + end-of-text)")
+        words = Counter(CHUNK.findall(text))
+        seqs = [(list(w.encode("utf-8")), n) for w, n in words.items()]
 
-        # Count each distinct chunk once; merges then run over unique chunks.
-        words = Counter(tuple(c.encode("utf-8")) for c in _CHUNK.findall(text))
+        pairs: Counter = Counter()
+        where: dict[tuple[int, int], set[int]] = defaultdict(set)
+        for i, (ids, n) in enumerate(seqs):
+            for p in zip(ids, ids[1:]):
+                pairs[p] += n
+                where[p].add(i)
+
         merges: list[tuple[int, int]] = []
-        for step in range(n_merges):
-            pairs: Counter = Counter()
-            for word, freq in words.items():
-                for pair in zip(word, word[1:]):
-                    pairs[pair] += freq
+        for _ in range(vocab_size - 257):
             if not pairs:
                 break
-            best = max(pairs, key=lambda p: (pairs[p], -p[0], -p[1]))
-            if pairs[best] < 2:
-                break
-            new_id = 256 + step
+            best = max(pairs, key=pairs.get)
+            new = 256 + len(merges)
             merges.append(best)
-            merged: Counter = Counter()
-            for word, freq in words.items():
-                merged[_merge(word, best, new_id)] += freq
-            words = merged
-        return cls(merges, specials)
+            for i in where.pop(best, ()):
+                ids, n = seqs[i]
+                for p in zip(ids, ids[1:]):
+                    pairs[p] -= n
+                    if pairs[p] <= 0:
+                        del pairs[p]
+                ids = _merge(ids, best, new)
+                seqs[i] = (ids, n)
+                for p in zip(ids, ids[1:]):
+                    pairs[p] += n
+                    where[p].add(i)
+        return cls(merges)
 
-    # ------------------------------------------------------------- encoding
-    def _encode_chunk(self, chunk: str) -> list[int]:
-        cached = self._cache.get(chunk)
-        if cached is not None:
-            return cached
-        word = tuple(chunk.encode("utf-8"))
-        while len(word) > 1:
-            pair = min(zip(word, word[1:]), key=lambda p: self.ranks.get(p, float("inf")))
-            rank = self.ranks.get(pair)
-            if rank is None:
-                break
-            word = _merge(word, pair, 256 + rank)
-        ids = list(word)
-        if len(self._cache) < 200_000:
-            self._cache[chunk] = ids
+    def _encode_chunk(self, word: str) -> list[int]:
+        ids = self._cache.get(word)
+        if ids is None:
+            ids = list(word.encode("utf-8"))
+            while len(ids) > 1:
+                best = min(zip(ids, ids[1:]), key=lambda p: self.ranks.get(p, float("inf")))
+                if best not in self.ranks:
+                    break
+                ids = _merge(ids, best, self.ranks[best])
+            self._cache[word] = ids
         return ids
 
     def encode(self, text: str) -> list[int]:
-        parts = self._special_re.split(text) if self._special_re else [text]
-        ids: list[int] = []
-        for part in parts:
-            if part in self.special_ids:
-                ids.append(self.special_ids[part])
-            else:
-                for chunk in _CHUNK.findall(part):
-                    ids.extend(self._encode_chunk(chunk))
-        return ids
+        out: list[int] = []
+        for word in CHUNK.findall(text):
+            out.extend(self._encode_chunk(word))
+        return out
 
     def decode(self, ids) -> str:
-        out: list[bytes] = []
-        for i in ids:
-            i = int(i)
-            if i in self._id_to_special:
-                out.append(self._id_to_special[i].encode("utf-8"))
-            else:
-                out.append(self.vocab[i])
-        return b"".join(out).decode("utf-8", errors="replace")
+        data = b"".join(self.vocab[i] for i in ids if 0 <= i < len(self.vocab))
+        return data.decode("utf-8", errors="replace")
 
-    # ------------------------------------------------------------ save/load
     def save(self, path: str | Path) -> None:
-        Path(path).write_text(
-            json.dumps({"merges": self.merges, "specials": self.specials}), encoding="utf-8"
-        )
+        Path(path).write_text(json.dumps({"merges": self.merges}), encoding="utf-8")
 
     @classmethod
-    def load(cls, path: str | Path) -> "BPETokenizer":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
-        return cls([tuple(m) for m in data["merges"]], data["specials"])
+    def load(cls, path: str | Path) -> "Tokenizer":
+        return cls(json.loads(Path(path).read_text(encoding="utf-8"))["merges"])

@@ -1,33 +1,28 @@
-from osgpt.tokenizer import EOT, USER, BPETokenizer
+from osgpt.tokenizer import Tokenizer
 
-TEXT = "the quick brown fox jumps over the lazy dog. " * 50 + "नमस्ते दुनिया 🚗 ECU\n\ttabs"
+TEXT = "the cat sat on the mat. the cat ate the rat.\n" * 20
 
 
-def test_roundtrip_and_compression():
-    tok = BPETokenizer.train(TEXT, 300)
+def test_roundtrip_including_unseen_text():
+    tok = Tokenizer.train(TEXT, 300)
+    for s in (TEXT, "unseen words, ünïcödé, 日本語, emoji 🚗\n\n  tabs\tand spaces  ", ""):
+        assert tok.decode(tok.encode(s)) == s
+
+
+def test_merges_compress_and_ids_in_range():
+    tok = Tokenizer.train(TEXT, 300)
     ids = tok.encode(TEXT)
-    assert tok.decode(ids) == TEXT
-    assert len(ids) < len(TEXT.encode("utf-8"))
-    assert max(ids) < tok.vocab_size
-
-
-def test_unseen_text_roundtrips():
-    tok = BPETokenizer.train(TEXT, 300)
-    s = "Zebra ünïcödé 你好 — never seen"
-    assert tok.decode(tok.encode(s)) == s
-
-
-def test_specials_are_single_tokens():
-    tok = BPETokenizer.train(TEXT, 300)
-    ids = tok.encode(f"{USER}hi{EOT}")
-    assert ids[0] == tok.special_ids[USER]
-    assert ids[-1] == tok.eot_id
-    assert tok.decode(ids) == f"{USER}hi{EOT}"
+    assert len(ids) < len(TEXT.encode()) / 2
+    assert all(0 <= i < tok.vocab_size for i in ids)
+    assert tok.eot_id == tok.vocab_size - 1
 
 
 def test_save_load(tmp_path):
-    tok = BPETokenizer.train(TEXT, 300)
-    tok.save(tmp_path / "tok.json")
-    again = BPETokenizer.load(tmp_path / "tok.json")
+    tok = Tokenizer.train(TEXT, 280)
+    tok.save(tmp_path / "t.json")
+    again = Tokenizer.load(tmp_path / "t.json")
     assert again.encode(TEXT) == tok.encode(TEXT)
-    assert again.vocab_size == tok.vocab_size
+
+
+def test_training_is_deterministic():
+    assert Tokenizer.train(TEXT, 290).merges == Tokenizer.train(TEXT, 290).merges

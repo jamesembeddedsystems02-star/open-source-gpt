@@ -1,12 +1,15 @@
 """Decoder-only transformer (GPT), written from scratch in PyTorch.
 
-Pre-norm blocks with RMSNorm, rotary position embeddings (RoPE), causal
-self-attention, a GELU MLP, and input/output embedding weight tying.
+Design follows the building blocks common in current open-weight LLMs:
+pre-norm blocks with RMSNorm, rotary position embeddings (RoPE), causal
+self-attention with optional grouped-query attention, a SwiGLU MLP, no biases,
+and tied input/output embeddings.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+import math
+from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -21,13 +24,14 @@ class GPTConfig:
     n_head: int = 6
     n_embd: int = 384
     dropout: float = 0.0
+    n_kv_head: int = 0  # grouped-query attention: key/value heads; 0 means same as n_head
 
 
-# Parameter counts are for a 4096-token vocabulary.
+# Size presets. Parameter counts are approximate and exclude the vocabulary.
 PRESETS = {
-    "tiny": dict(n_layer=2, n_head=2, n_embd=64, block_size=64),  # ~0.4M, CPU smoke test
-    "small": dict(n_layer=6, n_head=6, n_embd=384, block_size=256),  # ~12M, laptop / free Colab
-    "base": dict(n_layer=12, n_head=12, n_embd=768, block_size=1024),  # ~88M, one good GPU
+    "tiny": dict(n_layer=4, n_head=4, n_embd=128, block_size=128),  # ~1M, runs on CPU
+    "small": dict(n_layer=8, n_head=8, n_kv_head=4, n_embd=512, block_size=512),  # ~25M, one Colab GPU
+    "base": dict(n_layer=12, n_head=12, n_kv_head=4, n_embd=768, block_size=1024),  # ~80M, near GPT-2 small
 }
 
 
@@ -41,9 +45,9 @@ class RMSNorm(nn.Module):
         return self.weight * x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + self.eps)
 
 
-def rope_tables(head_dim: int, block_size: int):
-    inv_freq = 1.0 / (10000 ** (torch.arange(0, head_dim, 2).float() / head_dim))
-    angles = torch.outer(torch.arange(block_size).float(), inv_freq)  # (T, head_dim/2)
+def rope_tables(head_dim: int, length: int, base: float = 10000.0):
+    freqs = 1.0 / (base ** (torch.arange(0, head_dim, 2).float() / head_dim))
+    angles = torch.outer(torch.arange(length).float(), freqs)  # (T, head_dim/2)
     return angles.cos(), angles.sin()
 
 
@@ -56,17 +60,22 @@ def apply_rope(x, cos, sin):
 class Attention(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
-        assert cfg.n_embd % cfg.n_head == 0
-        assert (cfg.n_embd // cfg.n_head) % 2 == 0, "head dimension must be even for RoPE"
         self.n_head = cfg.n_head
+        self.n_kv = cfg.n_kv_head or cfg.n_head
+        self.head_dim = cfg.n_embd // cfg.n_head
         self.dropout = cfg.dropout
-        self.qkv = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
+        self.q = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+        self.kv = nn.Linear(cfg.n_embd, 2 * self.n_kv * self.head_dim, bias=False)
         self.proj = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
 
     def forward(self, x, cos, sin):
         B, T, C = x.shape
-        q, k, v = self.qkv(x).view(B, T, 3, self.n_head, C // self.n_head).permute(2, 0, 3, 1, 4)
+        q = self.q(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+        k, v = self.kv(x).view(B, T, 2, self.n_kv, self.head_dim).permute(2, 0, 3, 1, 4)
         q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+        if self.n_kv != self.n_head:  # each key/value head is shared by a group of query heads
+            rep = self.n_head // self.n_kv
+            k, v = k.repeat_interleave(rep, dim=1), v.repeat_interleave(rep, dim=1)
         y = F.scaled_dot_product_attention(
             q, k, v, is_causal=True, dropout_p=self.dropout if self.training else 0.0
         )
@@ -79,21 +88,25 @@ class Block(nn.Module):
         self.norm1 = RMSNorm(cfg.n_embd)
         self.attn = Attention(cfg)
         self.norm2 = RMSNorm(cfg.n_embd)
-        self.mlp = nn.Sequential(
-            nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False),
-            nn.GELU(),
-            nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False),
-        )
+        hidden = 8 * cfg.n_embd // 3  # SwiGLU uses 3 matrices, so 8/3 keeps the 4x-MLP parameter count
+        self.gate = nn.Linear(cfg.n_embd, hidden, bias=False)
+        self.up = nn.Linear(cfg.n_embd, hidden, bias=False)
+        self.proj = nn.Linear(hidden, cfg.n_embd, bias=False)
         self.drop = nn.Dropout(cfg.dropout)
 
     def forward(self, x, cos, sin):
         x = x + self.drop(self.attn(self.norm1(x), cos, sin))
-        return x + self.drop(self.mlp(self.norm2(x)))
+        h = self.norm2(x)
+        return x + self.drop(self.proj(F.silu(self.gate(h)) * self.up(h)))  # SwiGLU
 
 
 class GPT(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
+        if cfg.n_embd % cfg.n_head or (cfg.n_embd // cfg.n_head) % 2:
+            raise ValueError("n_embd / n_head must be an even integer")
+        if cfg.n_kv_head and cfg.n_head % cfg.n_kv_head:
+            raise ValueError("n_head must be a multiple of n_kv_head")
         self.cfg = cfg
         self.embed = nn.Embedding(cfg.vocab_size, cfg.n_embd)
         self.drop = nn.Dropout(cfg.dropout)
@@ -101,19 +114,20 @@ class GPT(nn.Module):
         self.norm = RMSNorm(cfg.n_embd)
         self.head = nn.Linear(cfg.n_embd, cfg.vocab_size, bias=False)
         self.head.weight = self.embed.weight  # weight tying
+
         cos, sin = rope_tables(cfg.n_embd // cfg.n_head, cfg.block_size)
-        self.register_buffer("rope_cos", cos, persistent=False)
-        self.register_buffer("rope_sin", sin, persistent=False)
+        self.register_buffer("cos", cos, persistent=False)
+        self.register_buffer("sin", sin, persistent=False)
 
         self.apply(self._init)
-        for name, p in self.named_parameters():  # scaled init on residual outputs
-            if name.endswith("proj.weight") or name.endswith("mlp.2.weight"):
-                nn.init.normal_(p, mean=0.0, std=0.02 / (2 * cfg.n_layer) ** 0.5)
+        for block in self.blocks:  # scale residual outputs so depth doesn't blow up activations
+            for layer in (block.attn.proj, block.proj):
+                nn.init.normal_(layer.weight, std=0.02 / math.sqrt(2 * cfg.n_layer))
 
     @staticmethod
-    def _init(m):
-        if isinstance(m, (nn.Linear, nn.Embedding)):
-            nn.init.normal_(m.weight, mean=0.0, std=0.02)
+    def _init(module):
+        if isinstance(module, (nn.Linear, nn.Embedding)):
+            nn.init.normal_(module.weight, std=0.02)
 
     def num_params(self) -> int:
         return sum(p.numel() for p in self.parameters())
@@ -122,8 +136,8 @@ class GPT(nn.Module):
         T = idx.shape[1]
         if T > self.cfg.block_size:
             raise ValueError(f"sequence length {T} exceeds block_size {self.cfg.block_size}")
-        cos, sin = self.rope_cos[:T], self.rope_sin[:T]
         x = self.drop(self.embed(idx))
+        cos, sin = self.cos[:T], self.sin[:T]
         for block in self.blocks:
             x = block(x, cos, sin)
         logits = self.head(self.norm(x))
@@ -134,7 +148,6 @@ class GPT(nn.Module):
 
     @torch.no_grad()
     def generate(self, idx, max_new_tokens, temperature=0.8, top_k=50, stop_id=None):
-        """Sample tokens after idx (B, T). Stops early if every row hits stop_id."""
         for _ in range(max_new_tokens):
             logits, _ = self(idx[:, -self.cfg.block_size :])
             logits = logits[:, -1, :]
@@ -150,13 +163,3 @@ class GPT(nn.Module):
             if stop_id is not None and (nxt == stop_id).all():
                 break
         return idx
-
-    def save(self, path, **extra):
-        torch.save({"config": asdict(self.cfg), "model": self.state_dict(), **extra}, path)
-
-    @classmethod
-    def load(cls, path, device="cpu"):
-        ckpt = torch.load(path, map_location=device, weights_only=True)
-        model = cls(GPTConfig(**ckpt["config"]))
-        model.load_state_dict(ckpt["model"])
-        return model.to(device), ckpt
