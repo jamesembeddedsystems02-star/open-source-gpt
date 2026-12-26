@@ -30,6 +30,7 @@ def main(argv=None) -> None:
     ap.add_argument("--max-new-tokens", type=int, default=200)
     ap.add_argument("--temperature", type=float, default=0.8)
     ap.add_argument("--top-k", type=int, default=50)
+    ap.add_argument("--top-p", type=float, default=None, help="nucleus sampling, e.g. 0.9")
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args(argv)
 
@@ -38,7 +39,8 @@ def main(argv=None) -> None:
     model, tok, device = load(args.ckpt)
     ids = tok.encode(args.prompt) or [tok.eot_id]
     idx = torch.tensor([ids], dtype=torch.long, device=device)
-    out = model.generate(idx, args.max_new_tokens, args.temperature, args.top_k, stop_id=tok.eot_id)
+    out = model.generate(idx, args.max_new_tokens, args.temperature, args.top_k, args.top_p,
+                         stop_id=tok.eot_id)
     print(tok.decode(out[0].tolist()))
 
 

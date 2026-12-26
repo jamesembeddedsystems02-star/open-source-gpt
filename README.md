@@ -28,13 +28,16 @@ Decoder-only transformer, following the design common to current open-weight LLM
 | Other | No biases, tied input/output embeddings |
 | Tokenizer | Byte-level BPE, trained on your own text |
 
-Not implemented yet: mixture-of-experts layers, KV cache, QK-norm.
+Generation uses a key/value cache, so each new token costs one small step instead
+of a full pass over the context (about 10x faster for the `small` preset on CPU).
+
+Not implemented yet: mixture-of-experts layers, QK-norm.
 
 ## Quick start
 
 ```bash
 pip install -e ".[dev]"
-pytest                      # 10 tests
+pytest                      # 15 tests
 
 # 1. Put plain-text files in data/, then build the tokenizer and token files
 python -m osgpt.prepare --input data/*.txt --out data --vocab-size 4096
@@ -43,10 +46,16 @@ python -m osgpt.prepare --input data/*.txt --out data --vocab-size 4096
 python -m osgpt.train --data data --out out --preset tiny --steps 2000
 
 # 3. Generate
-python -m osgpt.sample --ckpt out/ckpt.pt --prompt "Once upon a time"
+python -m osgpt.sample --ckpt out/ckpt.pt --prompt "Once upon a time" --top-p 0.9
+
+# 4. Measure loss and perplexity on held-out text
+python -m osgpt.evaluate --ckpt out/ckpt.pt --data data
 ```
 
 Training uses a GPU automatically if one is present. Add `--resume` to continue a run.
+
+To train the `small` model on a free GPU, open
+[`notebooks/train_tinystories.ipynb`](notebooks/train_tinystories.ipynb) in Colab or Kaggle.
 
 ## Model sizes
 
@@ -66,17 +75,19 @@ files and run `osgpt.prepare` on them.
 
 ## Status
 
-Tested on CPU only: unit tests pass, and a 300-step `tiny` run on 0.5 MB of text
-brought validation loss from about 7.6 (random) to 4.7. The `small` and `base`
-presets and GPU training have not been run yet.
+Tested on CPU only: unit tests pass, and a 600-step `tiny` run on 0.5 MB of text
+brought perplexity from 2048 (random) to about 63. The `small` and `base` presets
+have not been trained, and neither GPU training (including the half-precision
+path) nor the notebook has been run yet.
 
 ## Roadmap
 
 1. Train `small` on TinyStories on a Colab/Kaggle GPU and publish the checkpoint.
-2. KV cache for faster generation; top-p sampling.
-3. Chat format and instruction fine-tuning.
-4. Larger data, larger presets, mixture-of-experts layers.
-5. Evaluation scripts (perplexity, simple benchmarks).
+2. Chat format and instruction fine-tuning.
+3. Larger data, larger presets, mixture-of-experts layers.
+4. Benchmarks beyond perplexity.
+
+Done: KV cache, top-p sampling, perplexity evaluation, training notebook.
 
 ## Licence
 

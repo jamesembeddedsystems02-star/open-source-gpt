@@ -108,7 +108,9 @@ def main(argv=None) -> None:
         opt.load_state_dict(ckpt["optimizer"])
 
     use_amp = device == "cuda"
-    ctx = torch.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp)
+    # float16 + gradient scaling works on every CUDA GPU, including the free Colab/Kaggle T4
+    ctx = torch.autocast(device_type="cuda", dtype=torch.float16, enabled=use_amp)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
     print(f"device {device} | {model.num_params() / 1e6:.2f}M parameters | "
           f"{len(train)} train tokens | starting at step {step}")
 
@@ -124,9 +126,11 @@ def main(argv=None) -> None:
         with ctx:
             _, loss = model(x, y)
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
+        scaler.step(opt)
+        scaler.update()
         step += 1
 
         if step % args.eval_every == 0 or step == args.steps:
